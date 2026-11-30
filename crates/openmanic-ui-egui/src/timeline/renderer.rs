@@ -803,7 +803,7 @@ fn paint_schedule_overlays(
                 theme_tokens.schedule_bracket(),
             ),
         ));
-        let label_x = (pixels.start_x() + pixels.end_x()) * 0.5;
+        let label_x = f32::midpoint(pixels.start_x(), pixels.end_x());
         painter.text(
             Pos2::new(label_x + 0.5, top - 2.5),
             Align2::CENTER_BOTTOM,
