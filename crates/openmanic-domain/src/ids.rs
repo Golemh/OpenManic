@@ -55,7 +55,7 @@ impl<Kind> OpaqueId<Kind> {
             });
         }
         let mut value = [0_u8; 16];
-        for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let high = decode_lowercase_hex(pair[0])
                 .ok_or(OpaqueIdParseError::InvalidCharacter { index: index * 2 })?;
             let low =

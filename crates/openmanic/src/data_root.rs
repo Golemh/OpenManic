@@ -823,7 +823,7 @@ fn decode_value(encoded: &str) -> Result<String, LocatorError> {
         return Err(LocatorError::Malformed);
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    for chunk in encoded.as_bytes().chunks_exact(2) {
+    for chunk in encoded.as_bytes().as_chunks::<2>().0 {
         let chunk = std::str::from_utf8(chunk).map_err(|_| LocatorError::Malformed)?;
         bytes.push(u8::from_str_radix(chunk, 16).map_err(|_| LocatorError::Malformed)?);
     }

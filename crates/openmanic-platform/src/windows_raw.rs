@@ -188,7 +188,7 @@ impl RawEventIngress {
 
     fn allocate_source_order(&self) -> Option<u64> {
         self.next_source_order
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if current == 0 {
                     None
                 } else if current == u64::MAX {
