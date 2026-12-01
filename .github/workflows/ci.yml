@@ -13,16 +13,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # fmt never compiles, so it can stay on Linux; clippy and tests cannot:
+  # eframe is built with default-features off and no x11/wayland backend,
+  # and winit on Linux gets its backends from features only, so the
+  # workspace only truly builds on Windows and macOS. Match windows-release.yml.
+  format:
     # rustup installs the toolchain pinned in rust-toolchain.toml on first use
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Format
         run: cargo fmt --check
+  lint-and-test:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
