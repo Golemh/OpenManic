@@ -238,7 +238,7 @@ mod tests {
             )
             .expect("positive finite geometry");
             let generation = layout.generate(transform);
-            assert!(!generation.ticks().is_empty());
+            assert_ne!(generation.ticks().len(), 0);
             assert_tick_spacing(layout, &generation, logical_width, scale);
         }
     }

@@ -999,7 +999,7 @@ mod tests {
         );
         assert_eq!(category[0].raw_fragments()[0].raw_range(), range(0, 10));
         assert_eq!(category[0].raw_fragments()[0].visible_range(), range(0, 10));
-        assert!(category[3].raw_fragments().is_empty());
+        assert_eq!(category[3].raw_fragments(), []);
         assert_eq!(category[3].synthesized_unknown_ranges(), &[range(30, 40)]);
         assert_eq!(
             *snapshot

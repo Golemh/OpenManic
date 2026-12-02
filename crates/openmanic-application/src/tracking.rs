@@ -1429,7 +1429,7 @@ mod tests {
         );
         let persistence = service.into_persistence();
         assert_eq!(persistence.intents.len(), 2);
-        assert!(persistence.intents[1].closed_intervals().is_empty());
+        assert_eq!(persistence.intents[1].closed_intervals(), []);
         assert_eq!(
             persistence.intents[1].checkpoint().last_confirmed_utc(),
             time(TRACKING_CHECKPOINT_INTERVAL_US)

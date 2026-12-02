@@ -422,7 +422,7 @@ mod tests {
                 Scenario::ConcurrentJobs => "job",
                 Scenario::SlowedUi => "slowed_ui",
             };
-            assert!(!jsonl.is_empty());
+            assert_ne!(jsonl, "");
             assert!(jsonl.contains(&format!("\"record\":\"{expected}\"")));
         }
     }

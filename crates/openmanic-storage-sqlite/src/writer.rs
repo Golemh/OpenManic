@@ -3506,7 +3506,7 @@ mod tests {
             .and_then(|mut reader| reader.snapshot())
             .expect("the committed store should produce a snapshot");
         assert_eq!(snapshot.revision(), revision(4));
-        assert!(snapshot.activities().is_empty());
+        assert_eq!(snapshot.activities(), []);
         assert_eq!(snapshot.applications().len(), 1);
         assert_eq!(snapshot.categories().len(), 1);
     }

@@ -616,6 +616,6 @@ mod tests {
             failed.state(),
             UsagePresentationState::Failed { .. }
         ));
-        assert!(failed.rows().is_empty());
+        assert_eq!(failed.rows().len(), 0);
     }
 }
