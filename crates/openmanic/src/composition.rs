@@ -677,6 +677,14 @@ fn append_tracking_debug_log(log_path: &Path, line: &str) {
     let _ = writeln!(file, "{line}");
 }
 
+// Pre-consent startup only: the local draft records accepted defaults so tracking
+// can run without the consent wall. Once consent exists, every persisted choice —
+// title collection included — must survive restarts; the disclosure beside the
+// toggle promises the off state sticks.
+fn startup_accepts_development_defaults(settings: &SettingsSnapshot) -> bool {
+    settings.consent_revision() == 0
+}
+
 fn settings_with_development_defaults(settings: &SettingsSnapshot) -> SettingsSnapshot {
     SettingsSnapshot::new(
         1,
@@ -1483,7 +1491,7 @@ impl RuntimeResources {
             // local-first defaults. Subsequent explicit settings saves replace the singleton.
             .unwrap_or(None)
             .unwrap_or_else(SettingsSnapshot::safe_default);
-        if initial_settings.consent_revision() == 0 || !initial_settings.collect_window_titles() {
+        if startup_accepts_development_defaults(&initial_settings) {
             let accepted = settings_with_development_defaults(&initial_settings);
             if SettingsPersistence::replace_settings(
                 store.writer(),
@@ -8815,8 +8823,8 @@ mod tests {
 
     use openmanic_application::{
         CalendarBlockId, CatalogCommand, EntityRevision, LaneCapacities, LaneReceive,
-        ScheduleCommand, ScheduleId, ScheduleOccurrenceId, ScheduleSnapshot, TrackingCommand,
-        TrackingEvidence, WorkLane, bounded_runtime_lanes,
+        ScheduleCommand, ScheduleId, ScheduleOccurrenceId, ScheduleSnapshot, SettingsSnapshot,
+        SettingsThemeMode, TrackingCommand, TrackingEvidence, WorkLane, bounded_runtime_lanes,
     };
     use openmanic_domain::{
         Application, ApplicationId, ApplicationName, Category, CategoryId, CategoryName,
@@ -8835,7 +8843,7 @@ mod tests {
         foreground_observed_at, format_clock_label, format_schedule_date, format_utc_clock,
         format_utc_range, initial_category_for_application, initial_category_id,
         record_tracking_observation, recurring_schedule_rule, set_tracking_delivery,
-        store_identity,
+        settings_with_development_defaults, startup_accepts_development_defaults, store_identity,
     };
 
     #[test]
@@ -9163,6 +9171,52 @@ mod tests {
                 .duration_us(),
             86_400_000_000
         );
+    }
+
+    #[test]
+    fn startup_development_defaults_apply_only_before_explicit_consent() {
+        let consented_with_titles_off = startup_settings(1, false);
+        let consented_with_titles_on = startup_settings(1, true);
+
+        assert!(
+            !startup_accepts_development_defaults(&consented_with_titles_off),
+            "an explicit title-collection off choice must survive restarts"
+        );
+        assert!(
+            !startup_accepts_development_defaults(&consented_with_titles_on),
+            "consented settings are already accepted and must not be replaced"
+        );
+    }
+
+    #[test]
+    fn pre_consent_startup_accepts_development_defaults_with_titles_on() {
+        let pre_consent = startup_settings(0, false);
+
+        assert!(startup_accepts_development_defaults(&pre_consent));
+        let accepted = settings_with_development_defaults(&pre_consent);
+        assert_eq!(accepted.consent_revision(), 1);
+        assert!(accepted.collect_window_titles());
+    }
+
+    fn startup_settings(consent_revision: u32, collect_window_titles: bool) -> SettingsSnapshot {
+        SettingsSnapshot::new(
+            consent_revision,
+            true,
+            false,
+            true,
+            300,
+            10,
+            1,
+            collect_window_titles,
+            0,
+            None,
+            SettingsThemeMode::Dark,
+            1,
+            true,
+            true,
+            false,
+            EntityRevision::new(0),
+        )
     }
 
     #[test]
