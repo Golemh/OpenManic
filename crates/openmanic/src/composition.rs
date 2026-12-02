@@ -8832,16 +8832,17 @@ mod tests {
         UtcMicros,
     };
     use openmanic_platform::WindowsPlatformAction;
+    use openmanic_storage_sqlite::{SqliteStore, StoreOpenOptions};
 
     use crate::day::utc_now_micros;
 
     use super::{
         CommandIdentifiers, ForegroundSwitchDecision, ForegroundSwitchStabilizer,
-        PlatformActionRouter, ScheduleDraft, ScheduleDraftValidationError, TrackingDebugState,
-        UiInbox, UiIngress, calendar_schedule_target, category_filter_label, civil_date_from_days,
-        day_range, filter_entry_selected, focus_remaining_label, focus_remaining_us,
-        foreground_observed_at, format_clock_label, format_schedule_date, format_utc_clock,
-        format_utc_range, initial_category_for_application, initial_category_id,
+        PlatformActionRouter, RuntimeResources, ScheduleDraft, ScheduleDraftValidationError,
+        TrackingDebugState, UiInbox, UiIngress, calendar_schedule_target, category_filter_label,
+        civil_date_from_days, day_range, filter_entry_selected, focus_remaining_label,
+        focus_remaining_us, foreground_observed_at, format_clock_label, format_schedule_date,
+        format_utc_clock, format_utc_range, initial_category_for_application, initial_category_id,
         record_tracking_observation, recurring_schedule_rule, set_tracking_delivery,
         settings_with_development_defaults, startup_accepts_development_defaults, store_identity,
     };
@@ -9217,6 +9218,86 @@ mod tests {
             false,
             EntityRevision::new(0),
         )
+    }
+
+    #[test]
+    fn fresh_store_startup_synthesizes_accepted_consent_in_memory_only() {
+        // Characterizes today's first-launch path: a store with no settings row
+        // synthesizes accepted-consent defaults that permit tracking immediately,
+        // and the synthesis is never persisted back. If the first-launch contract
+        // changes by design — consent shown before tracking — these asserts change
+        // with it.
+        let data_root =
+            std::env::temp_dir().join(format!("openmanic-fresh-store-{}", std::process::id()));
+        std::fs::create_dir_all(&data_root).expect("test data root is created");
+        let store_path = data_root.join("openmanic.sqlite3");
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("fresh test store opens and migrates");
+
+        // Before startup nothing is persisted, so a restart cannot inherit consent.
+        let mut store = store;
+        assert_eq!(
+            store
+                .writer()
+                .settings_snapshot()
+                .expect("fresh settings read runs"),
+            None
+        );
+
+        let (runtime, _snapshots, _calendar_snapshots) =
+            RuntimeResources::start(store, data_root.clone())
+                .expect("startup wires runtime boundaries");
+        let settings = runtime
+            .settings_snapshot
+            .lock()
+            .expect("runtime settings lock");
+        assert_eq!(
+            settings.consent_revision(),
+            1,
+            "fresh store auto-accepts consent"
+        );
+        assert!(
+            settings.collect_window_titles(),
+            "fresh store collects titles by default"
+        );
+        assert!(
+            runtime
+                .tracking_permitted
+                .load(std::sync::atomic::Ordering::Acquire),
+            "tracking is permitted before any user interaction"
+        );
+        drop(settings);
+        drop(runtime);
+
+        // The synthesized defaults were not written back: the settings row is
+        // still absent, so nothing durable records that consent happened.
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("test store reopens");
+        let mut store = store;
+        assert_eq!(
+            store
+                .writer()
+                .settings_snapshot()
+                .expect("reopened settings read runs"),
+            None,
+            "consent synthesis is memory-only"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(data_root);
     }
 
     #[test]
