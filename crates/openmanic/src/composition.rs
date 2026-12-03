@@ -6118,41 +6118,67 @@ impl VerticalSliceApp {
         ui.add_space(16.0);
         ui.heading("Welcome to OpenManic");
         ui.label(
-            "Your activity data stays on this device. No account or network setup is required.",
+            "OpenManic records the foreground application on this device. Your data stays local — no account, no server, no network access.",
         );
-        ui.label("OpenManic records the foreground application after you continue. Window titles remain off by default.");
         ui.label(
-            "You can pause tracking or change privacy, startup, and data settings at any time.",
+            "Window titles are off by default. If you enable them, a title is kept only after it stays unchanged for two seconds, and the same text is stored once, not per observation.",
         );
+        ui.label(format!(
+            "Your data lives in {}. You can move it at any time from Settings \u{2192} Data & Categories \u{2192} Advanced data tools.",
+            self.bootstrap.data_root().path().display()
+        ));
+        ui.label(format!(
+            "Defaults: tracking starts when you accept; closing the window hides to the tray ({}); start at login is {}. Everything is changeable later in Settings.",
+            if settings.close_to_tray() {
+                "on"
+            } else {
+                "off"
+            },
+            if settings.start_at_login() {
+                "on"
+            } else {
+                "off"
+            }
+        ));
         if self.onboarding_submission_pending {
             ui.label("Saving your local tracking choice...");
             return;
         }
-        if ui.button("Accept defaults and start tracking").clicked() {
-            let accepted = SettingsSnapshot::new(
-                1,
-                settings.start_tracking_automatically(),
-                settings.start_at_login(),
-                settings.close_to_tray(),
-                settings.idle_threshold_seconds(),
-                settings.foreground_switch_delay_seconds(),
-                settings.idle_policy_code(),
-                settings.collect_window_titles(),
-                settings.time_zone_mode(),
-                settings.manual_time_zone_id().map(str::to_owned),
-                settings.theme_mode(),
-                settings.density_code(),
-                settings.notifications_enabled(),
-                settings.focus_sounds_enabled(),
-                settings.tray_explanation_acknowledged(),
-                settings.revision(),
-            );
-            // Row-ness decides no-row vs pinned-revision semantics: a pre-consent
-            // settings save may have created the singleton before consent.
-            let expected = self.runtime.settings_expected_revision(settings.revision());
-            if self.runtime.try_submit_settings(accepted, expected) {
-                self.onboarding_submission_pending = true;
+        ui.horizontal(|ui| {
+            if ui.button("Accept defaults and start tracking").clicked() {
+                self.queue_onboarding_acceptance(&settings);
             }
+            if ui.button("Open settings instead").clicked() {
+                self.request_layout_aware_navigation(openmanic_ui_egui::Route::Settings);
+            }
+        });
+    }
+
+    // Acceptance versions the explanation consent without changing any other
+    // preference. Row-ness decides no-row vs pinned-revision semantics: a
+    // pre-consent settings save may have created the singleton before consent.
+    fn queue_onboarding_acceptance(&mut self, settings: &SettingsSnapshot) {
+        let accepted = SettingsSnapshot::new(
+            1,
+            settings.start_tracking_automatically(),
+            settings.start_at_login(),
+            settings.close_to_tray(),
+            settings.idle_threshold_seconds(),
+            settings.foreground_switch_delay_seconds(),
+            settings.idle_policy_code(),
+            settings.collect_window_titles(),
+            settings.time_zone_mode(),
+            settings.manual_time_zone_id().map(str::to_owned),
+            settings.theme_mode(),
+            settings.density_code(),
+            settings.notifications_enabled(),
+            settings.focus_sounds_enabled(),
+            settings.tray_explanation_acknowledged(),
+            settings.revision(),
+        );
+        let expected = self.runtime.settings_expected_revision(settings.revision());
+        if self.runtime.try_submit_settings(accepted, expected) {
+            self.onboarding_submission_pending = true;
         }
     }
 
