@@ -34,12 +34,12 @@ use openmanic_application::{
     RecurringScheduleRuleChange, RuntimeLaneReceiver, RuntimeLanes, RuntimeSupervisor,
     RuntimeWorker, ScheduleCommand, ScheduleId, ScheduleOccurrenceId, SchedulePersistence,
     SchedulePersistenceError, ScheduleService, ScheduleSnapshot, SchemaRevision,
-    SettingsPersistence, SettingsSnapshot, ShutdownCoordinator, ShutdownPhase, ShutdownStep,
-    SnapshotEnvelope, ThreadRoot, TimelineApplication, TimelineContext, TimelineProjector,
-    TimelineRawIntervalId, TimelineSnapshot, TimelineSourceActivity, TitleDisclosure,
-    TitleObservationResult, TitleStabilizer, TrackingCommand, TrackingEvidence,
-    TrackingPersistenceIntent, TrackingPersistencePort, TrackingPersistenceSubmit, TrackingService,
-    WorkLane, bounded_runtime_lanes, latest_mailbox,
+    SettingsPersistence, SettingsPersistenceError, SettingsSnapshot, ShutdownCoordinator,
+    ShutdownPhase, ShutdownStep, SnapshotEnvelope, ThreadRoot, TimelineApplication,
+    TimelineContext, TimelineProjector, TimelineRawIntervalId, TimelineSnapshot,
+    TimelineSourceActivity, TitleDisclosure, TitleObservationResult, TitleStabilizer,
+    TrackingCommand, TrackingEvidence, TrackingPersistenceIntent, TrackingPersistencePort,
+    TrackingPersistenceSubmit, TrackingService, WorkLane, bounded_runtime_lanes, latest_mailbox,
 };
 #[cfg(windows)]
 use openmanic_application::{
@@ -1381,6 +1381,7 @@ struct RuntimeResources {
     settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: Arc<AtomicBool>,
     settings_row_persisted: Arc<AtomicBool>,
+    settings_save_failure: Arc<Mutex<Option<String>>>,
     tracking_debug: Arc<Mutex<TrackingDebugState>>,
     tracking_debug_log: PathBuf,
     restore_requested: Arc<AtomicBool>,
@@ -1474,6 +1475,7 @@ impl RuntimeResources {
             |settings| settings.consent_revision() > 0 && settings.start_tracking_automatically(),
         )));
         let settings_row_persisted = Arc::new(AtomicBool::new(settings_row_persisted));
+        let settings_save_failure = Arc::new(Mutex::new(None));
         let tracking_debug = Arc::new(Mutex::new(TrackingDebugState::default()));
         let tracking_debug_log = data_root.join("tracking-debug.log");
         let store = Arc::new(Mutex::new(store));
@@ -1500,6 +1502,7 @@ impl RuntimeResources {
         let worker_settings_snapshot = Arc::clone(&settings_snapshot);
         let worker_tracking_permitted = Arc::clone(&tracking_permitted);
         let worker_settings_row_persisted = Arc::clone(&settings_row_persisted);
+        let worker_settings_save_failure = Arc::clone(&settings_save_failure);
         let worker_store = Arc::clone(&store);
         let writer_handle = thread::Builder::new()
             .name(ThreadRoot::new(RuntimeWorker::Writer).name().to_owned())
@@ -1522,6 +1525,7 @@ impl RuntimeResources {
                     worker_settings_snapshot,
                     worker_tracking_permitted,
                     worker_settings_row_persisted,
+                    worker_settings_save_failure,
                 );
             })
             .map_err(|_| CompositionError::Runtime)?;
@@ -1553,6 +1557,7 @@ impl RuntimeResources {
                 settings_snapshot,
                 tracking_permitted,
                 settings_row_persisted,
+                settings_save_failure,
                 tracking_debug,
                 tracking_debug_log,
                 restore_requested: Arc::new(AtomicBool::new(false)),
@@ -1750,6 +1755,15 @@ impl RuntimeResources {
         } else {
             None
         }
+    }
+
+    /// Returns the most recent unpublished settings-write failure, clearing it,
+    /// so a screen waiting on a save can surface the reason and offer a retry.
+    fn take_settings_save_failure(&self) -> Option<String> {
+        self.settings_save_failure
+            .lock()
+            .ok()
+            .and_then(|mut failure| failure.take())
     }
 
     fn try_submit_settings(
@@ -2586,6 +2600,7 @@ fn run_writer_worker(
     settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: Arc<AtomicBool>,
     settings_row_persisted: Arc<AtomicBool>,
+    settings_save_failure: Arc<Mutex<Option<String>>>,
 ) {
     let foreground_switch_delay_seconds = settings_snapshot.lock().map_or(
         openmanic_application::DEFAULT_FOREGROUND_SWITCH_DELAY_SECONDS,
@@ -2643,6 +2658,7 @@ fn run_writer_worker(
                     &settings_snapshot,
                     &tracking_permitted,
                     &settings_row_persisted,
+                    &settings_save_failure,
                 );
                 let event = services.tracking.handle(system_checkpoint());
                 let persisted = event.committed_data_revision().is_some()
@@ -2673,6 +2689,7 @@ fn run_writer_worker(
                     &settings_snapshot,
                     &tracking_permitted,
                     &settings_row_persisted,
+                    &settings_save_failure,
                 );
                 if let Some(request) = current_calendar_projection.as_ref() {
                     publish_calendar_snapshot(&store, request, &calendar_snapshots);
@@ -2764,6 +2781,7 @@ fn drain_writer_lanes(
     settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: &Arc<AtomicBool>,
     settings_row_persisted: &Arc<AtomicBool>,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
 ) {
     while let LaneReceive::Work { work, .. } = lanes.try_receive() {
         process_writer_work(
@@ -2779,7 +2797,64 @@ fn drain_writer_lanes(
             settings_snapshot,
             tracking_permitted,
             settings_row_persisted,
+            settings_save_failure,
         );
+    }
+}
+
+// One durable settings replacement. A failed write must record its reason where
+// the UI can take it, or a screen waiting on "saving" has no way to recover.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the replacement touches each independent runtime boundary exactly once"
+)]
+fn process_settings_replacement(
+    snapshot: SettingsSnapshot,
+    expected_revision: Option<EntityRevision>,
+    store: &Arc<Mutex<SqliteStore>>,
+    settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
+    tracking_permitted: &Arc<AtomicBool>,
+    settings_row_persisted: &Arc<AtomicBool>,
+    foreground_switch_stabilizer: &mut ForegroundSwitchStabilizer,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
+) {
+    let write = store
+        .lock()
+        .map_err(|_| SettingsPersistenceError::Failed)
+        .and_then(|mut writer_store| {
+            SettingsPersistence::replace_settings(
+                writer_store.writer(),
+                &snapshot,
+                expected_revision,
+            )
+        });
+    match write {
+        Ok(_) => {
+            let Ok(mut current) = settings_snapshot.lock() else {
+                return;
+            };
+            settings_row_persisted.store(true, Ordering::Release);
+            tracking_permitted.store(
+                snapshot.consent_revision() > 0 && snapshot.start_tracking_automatically(),
+                Ordering::Release,
+            );
+            foreground_switch_stabilizer
+                .set_delay_seconds(snapshot.foreground_switch_delay_seconds());
+            *current = snapshot;
+        }
+        Err(error) => {
+            if let Ok(mut last_failure) = settings_save_failure.lock() {
+                // The reason names the call, the revision it pinned, and the
+                // storage's own error, so the record is actionable as-is.
+                *last_failure = Some(format!(
+                    "replace_settings (expected revision {}) failed: {error:?}",
+                    expected_revision.map_or_else(
+                        || "absent".to_owned(),
+                        |revision| revision.get().to_string()
+                    ),
+                ));
+            }
+        }
     }
 }
 
@@ -2804,31 +2879,23 @@ fn process_writer_work(
     settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: &Arc<AtomicBool>,
     settings_row_persisted: &Arc<AtomicBool>,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
 ) {
     if let WriterWork::Settings {
         snapshot,
         expected_revision,
     } = work
     {
-        if let Ok(mut writer_store) = store.lock()
-            && SettingsPersistence::replace_settings(
-                writer_store.writer(),
-                &snapshot,
-                expected_revision,
-            )
-            .is_ok()
-            && let Ok(mut current) = settings_snapshot.lock()
-        {
-            settings_row_persisted.store(true, Ordering::Release);
-            tracking_permitted.store(
-                snapshot.consent_revision() > 0 && snapshot.start_tracking_automatically(),
-                Ordering::Release,
-            );
-            services
-                .foreground_switch_stabilizer
-                .set_delay_seconds(snapshot.foreground_switch_delay_seconds());
-            *current = snapshot;
-        }
+        process_settings_replacement(
+            snapshot,
+            expected_revision,
+            store,
+            settings_snapshot,
+            tracking_permitted,
+            settings_row_persisted,
+            &mut services.foreground_switch_stabilizer,
+            settings_save_failure,
+        );
         return;
     }
     if let WriterWork::Layout {
@@ -4190,6 +4257,7 @@ struct VerticalSliceApp {
     close_to_tray: WindowsTrayController,
     settings_controller: SettingsController,
     onboarding_submission_pending: bool,
+    onboarding_failure: Option<String>,
     export_destination: String,
     import_source: String,
     backup_destination: String,
@@ -4299,6 +4367,10 @@ impl VerticalSlice {
         3
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the initializer names every app-owned field once, in declaration order; splitting it would just hide the field list"
+    )]
     fn into_native_app(self) -> VerticalSliceApp {
         let layout = self.runtime.layout_snapshot.lock().map_or_else(
             |_| LayoutDocument::safe_default(),
@@ -4344,6 +4416,7 @@ impl VerticalSlice {
             close_to_tray,
             settings_controller,
             onboarding_submission_pending: false,
+            onboarding_failure: None,
             export_destination: String::new(),
             import_source: String::new(),
             backup_destination: String::new(),
@@ -6140,9 +6213,20 @@ impl VerticalSliceApp {
                 "off"
             }
         ));
+        // A recorded writer failure releases the wait and shows the reason; the
+        // buttons below stay clickable so consent can be retried.
+        if let Some(reason) = self.runtime.take_settings_save_failure() {
+            self.onboarding_submission_pending = false;
+            self.onboarding_failure = Some(reason);
+        }
         if self.onboarding_submission_pending {
             ui.label("Saving your local tracking choice...");
             return;
+        }
+        if let Some(reason) = &self.onboarding_failure {
+            ui.label(format!(
+                "Saving your choice did not go through ({reason}). Nothing was changed — please try again."
+            ));
         }
         ui.horizontal(|ui| {
             if ui.button("Accept defaults and start tracking").clicked() {
@@ -6176,9 +6260,14 @@ impl VerticalSliceApp {
             settings.tray_explanation_acknowledged(),
             settings.revision(),
         );
+        self.onboarding_failure = None;
         let expected = self.runtime.settings_expected_revision(settings.revision());
         if self.runtime.try_submit_settings(accepted, expected) {
             self.onboarding_submission_pending = true;
+        } else {
+            self.onboarding_failure = Some(
+                "the save could not be queued. Try again after current work finishes.".to_owned(),
+            );
         }
     }
 
@@ -8833,7 +8922,10 @@ fn store_identity(root: &Path) -> [u8; 16] {
 mod tests {
     use std::{
         fs,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use openmanic_application::{
@@ -8859,8 +8951,8 @@ mod tests {
         civil_date_from_days, day_range, filter_entry_selected, focus_remaining_label,
         focus_remaining_us, foreground_observed_at, format_clock_label, format_schedule_date,
         format_utc_clock, format_utc_range, initial_category_for_application, initial_category_id,
-        record_tracking_observation, recurring_schedule_rule, set_tracking_delivery,
-        store_identity,
+        process_settings_replacement, record_tracking_observation, recurring_schedule_rule,
+        set_tracking_delivery, store_identity,
     };
 
     #[test]
@@ -9432,6 +9524,137 @@ mod tests {
         );
         drop(runtime);
         let _ = std::fs::remove_dir_all(persisted_root);
+    }
+
+    // Shared harness for driving the settings replacement without worker threads.
+    struct SettingsReplacementHarness {
+        data_root: std::path::PathBuf,
+        store: Arc<Mutex<SqliteStore>>,
+        settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
+        tracking_permitted: Arc<AtomicBool>,
+        settings_row_persisted: Arc<AtomicBool>,
+        settings_save_failure: Arc<Mutex<Option<String>>>,
+        stabilizer: ForegroundSwitchStabilizer,
+    }
+
+    impl SettingsReplacementHarness {
+        fn open(tag: &str) -> Self {
+            let data_root =
+                std::env::temp_dir().join(format!("openmanic-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&data_root).expect("test data root is created");
+            let store = SqliteStore::open(
+                &data_root.join("openmanic.sqlite3"),
+                &StoreOpenOptions::new(
+                    store_identity(&data_root),
+                    utc_now_micros(),
+                    env!("CARGO_PKG_VERSION"),
+                ),
+            )
+            .expect("failure-path test store opens and migrates");
+            Self {
+                data_root,
+                store: Arc::new(Mutex::new(store)),
+                settings_snapshot: Arc::new(Mutex::new(SettingsSnapshot::safe_default())),
+                tracking_permitted: Arc::new(AtomicBool::new(false)),
+                settings_row_persisted: Arc::new(AtomicBool::new(false)),
+                settings_save_failure: Arc::new(Mutex::new(None)),
+                stabilizer: ForegroundSwitchStabilizer::new(10),
+            }
+        }
+
+        fn replace(&mut self, expected_revision: Option<EntityRevision>) {
+            let snapshot = startup_settings(1, false);
+            process_settings_replacement(
+                snapshot,
+                expected_revision,
+                &self.store,
+                &self.settings_snapshot,
+                &self.tracking_permitted,
+                &self.settings_row_persisted,
+                &mut self.stabilizer,
+                &self.settings_save_failure,
+            );
+        }
+    }
+
+    impl Drop for SettingsReplacementHarness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data_root);
+        }
+    }
+
+    #[test]
+    fn settings_write_failure_records_reason_and_keeps_banner_open() {
+        let mut harness = SettingsReplacementHarness::open("save-failure");
+
+        // The race the row-ness tracking exists for: no settings row yet, so a
+        // pinned-revision expectation conflicts and the reason must land in the
+        // failure slot instead of vanishing.
+        harness.replace(Some(EntityRevision::new(0)));
+        let reason = harness
+            .settings_save_failure
+            .lock()
+            .expect("failure slot lock")
+            .take()
+            .expect("a failed write records its reason");
+        assert!(
+            reason.contains("RevisionConflict"),
+            "the reason names the storage error: {reason}"
+        );
+        assert!(
+            reason.contains("expected revision 0"),
+            "the reason names the pinned expectation: {reason}"
+        );
+        assert!(
+            !harness.tracking_permitted.load(Ordering::Acquire),
+            "a failed consent write must not permit tracking"
+        );
+        assert_eq!(
+            harness
+                .settings_snapshot
+                .lock()
+                .expect("runtime settings lock")
+                .consent_revision(),
+            0
+        );
+    }
+
+    #[test]
+    fn settings_write_retry_after_failure_consents_and_clears_the_slot() {
+        let mut harness = SettingsReplacementHarness::open("save-recovery");
+        harness.replace(Some(EntityRevision::new(0)));
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .take()
+                .is_some()
+        );
+
+        // Retry with no-row semantics succeeds: tracking opens, the snapshot
+        // updates, and the failure slot stays empty for the next write.
+        harness.replace(None);
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .is_none(),
+            "a successful write leaves no failure behind"
+        );
+        assert!(
+            harness.tracking_permitted.load(Ordering::Acquire),
+            "an accepted consent write permits tracking"
+        );
+        assert_eq!(
+            harness
+                .settings_snapshot
+                .lock()
+                .expect("runtime settings lock")
+                .consent_revision(),
+            1
+        );
     }
 
     #[test]
