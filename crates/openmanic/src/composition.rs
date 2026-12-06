@@ -8600,6 +8600,10 @@ impl eframe::App for VerticalSliceApp {
             .id_salt("openmanic-dashboard-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // First thing in the scroll: anything after the ScrollArea gets
+                // zero height (the area is not auto-shrunk), so the consent
+                // card must live inside it.
+                self.render_onboarding(ui);
                 let route_before_shell = self.app.controller().model().route();
                 let tracking_enabled = !self.tracking_paused;
                 self.app.set_header_tracking_enabled(tracking_enabled);
@@ -8630,7 +8634,6 @@ impl eframe::App for VerticalSliceApp {
                         openmanic_ui_egui::Route::Settings => self.render_settings_dashboard(ui),
                     });
             });
-        self.render_onboarding(ui);
         self.publish_day_projection();
         self.dispatch_ui_commands();
         let context = ui.ctx().clone();
