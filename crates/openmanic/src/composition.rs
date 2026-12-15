@@ -6238,11 +6238,25 @@ impl VerticalSliceApp {
         });
     }
 
-    // Acceptance versions the explanation consent without changing any other
-    // preference. Row-ness decides no-row vs pinned-revision semantics: a
-    // pre-consent settings save may have created the singleton before consent.
+    // Row-ness decides no-row vs pinned-revision semantics: a pre-consent
+    // settings save may have created the singleton before consent.
     fn queue_onboarding_acceptance(&mut self, settings: &SettingsSnapshot) {
-        let accepted = SettingsSnapshot::new(
+        let accepted = Self::onboarding_accepted_settings(settings);
+        self.onboarding_failure = None;
+        let expected = self.runtime.settings_expected_revision(settings.revision());
+        if self.runtime.try_submit_settings(accepted, expected) {
+            self.onboarding_submission_pending = true;
+        } else {
+            self.onboarding_failure = Some(
+                "the save could not be queued. Try again after current work finishes.".to_owned(),
+            );
+        }
+    }
+
+    // Acceptance versions the explanation consent without changing any other
+    // preference, so toggles changed in settings before consent survive it.
+    fn onboarding_accepted_settings(settings: &SettingsSnapshot) -> SettingsSnapshot {
+        SettingsSnapshot::new(
             1,
             settings.start_tracking_automatically(),
             settings.start_at_login(),
@@ -6259,16 +6273,7 @@ impl VerticalSliceApp {
             settings.focus_sounds_enabled(),
             settings.tray_explanation_acknowledged(),
             settings.revision(),
-        );
-        self.onboarding_failure = None;
-        let expected = self.runtime.settings_expected_revision(settings.revision());
-        if self.runtime.try_submit_settings(accepted, expected) {
-            self.onboarding_submission_pending = true;
-        } else {
-            self.onboarding_failure = Some(
-                "the save could not be queued. Try again after current work finishes.".to_owned(),
-            );
-        }
+        )
     }
 
     fn reconcile_persisted_appearance(&mut self, context: &eframe::egui::Context) {
@@ -8950,12 +8955,12 @@ mod tests {
     use super::{
         CommandIdentifiers, ForegroundSwitchDecision, ForegroundSwitchStabilizer,
         PlatformActionRouter, RuntimeResources, ScheduleDraft, ScheduleDraftValidationError,
-        TrackingDebugState, UiInbox, UiIngress, calendar_schedule_target, category_filter_label,
-        civil_date_from_days, day_range, filter_entry_selected, focus_remaining_label,
-        focus_remaining_us, foreground_observed_at, format_clock_label, format_schedule_date,
-        format_utc_clock, format_utc_range, initial_category_for_application, initial_category_id,
-        process_settings_replacement, record_tracking_observation, recurring_schedule_rule,
-        set_tracking_delivery, store_identity,
+        TrackingDebugState, UiInbox, UiIngress, VerticalSliceApp, calendar_schedule_target,
+        category_filter_label, civil_date_from_days, day_range, filter_entry_selected,
+        focus_remaining_label, focus_remaining_us, foreground_observed_at, format_clock_label,
+        format_schedule_date, format_utc_clock, format_utc_range, initial_category_for_application,
+        initial_category_id, process_settings_replacement, record_tracking_observation,
+        recurring_schedule_rule, set_tracking_delivery, store_identity,
     };
 
     #[test]
@@ -9565,8 +9570,8 @@ mod tests {
             }
         }
 
-        fn replace(&mut self, expected_revision: Option<EntityRevision>) {
-            let snapshot = startup_settings(1, false);
+        fn replace(&mut self, consent_revision: u32, expected_revision: Option<EntityRevision>) {
+            let snapshot = startup_settings(consent_revision, false);
             process_settings_replacement(
                 snapshot,
                 expected_revision,
@@ -9593,7 +9598,7 @@ mod tests {
         // The race the row-ness tracking exists for: no settings row yet, so a
         // pinned-revision expectation conflicts and the reason must land in the
         // failure slot instead of vanishing.
-        harness.replace(Some(EntityRevision::new(0)));
+        harness.replace(1, Some(EntityRevision::new(0)));
         let reason = harness
             .settings_save_failure
             .lock()
@@ -9612,6 +9617,10 @@ mod tests {
             !harness.tracking_permitted.load(Ordering::Acquire),
             "a failed consent write must not permit tracking"
         );
+        assert!(
+            !harness.settings_row_persisted.load(Ordering::Acquire),
+            "a failed first write leaves the store without a settings row"
+        );
         assert_eq!(
             harness
                 .settings_snapshot
@@ -9625,7 +9634,7 @@ mod tests {
     #[test]
     fn settings_write_retry_after_failure_consents_and_clears_the_slot() {
         let mut harness = SettingsReplacementHarness::open("save-recovery");
-        harness.replace(Some(EntityRevision::new(0)));
+        harness.replace(1, Some(EntityRevision::new(0)));
         assert!(
             harness
                 .settings_save_failure
@@ -9637,7 +9646,7 @@ mod tests {
 
         // Retry with no-row semantics succeeds: tracking opens, the snapshot
         // updates, and the failure slot stays empty for the next write.
-        harness.replace(None);
+        harness.replace(1, None);
         assert!(
             harness
                 .settings_save_failure
@@ -9650,6 +9659,10 @@ mod tests {
             harness.tracking_permitted.load(Ordering::Acquire),
             "an accepted consent write permits tracking"
         );
+        assert!(
+            harness.settings_row_persisted.load(Ordering::Acquire),
+            "after the first successful write, later writes must pin the row's revision"
+        );
         assert_eq!(
             harness
                 .settings_snapshot
@@ -9657,6 +9670,62 @@ mod tests {
                 .expect("runtime settings lock")
                 .consent_revision(),
             1
+        );
+    }
+
+    #[test]
+    fn pre_consent_settings_save_creates_the_row_but_keeps_tracking_off() {
+        // "Open settings instead" can save before consent. That write must mark
+        // the row as existing, so the later acceptance pins its revision, and
+        // must not start tracking on its own.
+        let mut harness = SettingsReplacementHarness::open("pre-consent-save");
+        harness.replace(0, None);
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .is_none(),
+            "a first write with no-row semantics succeeds"
+        );
+        assert!(
+            harness.settings_row_persisted.load(Ordering::Acquire),
+            "a successful write records that the settings row now exists"
+        );
+        assert!(
+            !harness.tracking_permitted.load(Ordering::Acquire),
+            "a settings save without consent must not permit tracking"
+        );
+    }
+
+    #[test]
+    fn onboarding_acceptance_versions_consent_and_keeps_every_other_choice() {
+        // Every field differs from safe_default, and neighbouring bools differ
+        // from each other, so a builder that drops or swaps a choice fails.
+        let choices = |consent_revision| {
+            SettingsSnapshot::new(
+                consent_revision,
+                false,
+                true,
+                false,
+                600,
+                5,
+                2,
+                true,
+                1,
+                Some("America/Toronto".to_owned()),
+                SettingsThemeMode::Light,
+                2,
+                false,
+                true,
+                true,
+                EntityRevision::new(3),
+            )
+        };
+        assert_eq!(
+            VerticalSliceApp::onboarding_accepted_settings(&choices(0)),
+            choices(1),
+            "acceptance moves only the consent revision"
         );
     }
 
