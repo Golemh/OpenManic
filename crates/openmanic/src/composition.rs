@@ -34,12 +34,12 @@ use openmanic_application::{
     RecurringScheduleRuleChange, RuntimeLaneReceiver, RuntimeLanes, RuntimeSupervisor,
     RuntimeWorker, ScheduleCommand, ScheduleId, ScheduleOccurrenceId, SchedulePersistence,
     SchedulePersistenceError, ScheduleService, ScheduleSnapshot, SchemaRevision,
-    SettingsPersistence, SettingsSnapshot, ShutdownCoordinator, ShutdownPhase, ShutdownStep,
-    SnapshotEnvelope, ThreadRoot, TimelineApplication, TimelineContext, TimelineProjector,
-    TimelineRawIntervalId, TimelineSnapshot, TimelineSourceActivity, TitleDisclosure,
-    TitleObservationResult, TitleStabilizer, TrackingCommand, TrackingEvidence,
-    TrackingPersistenceIntent, TrackingPersistencePort, TrackingPersistenceSubmit, TrackingService,
-    WorkLane, bounded_runtime_lanes, latest_mailbox,
+    SettingsPersistence, SettingsPersistenceError, SettingsSnapshot, ShutdownCoordinator,
+    ShutdownPhase, ShutdownStep, SnapshotEnvelope, ThreadRoot, TimelineApplication,
+    TimelineContext, TimelineProjector, TimelineRawIntervalId, TimelineSnapshot,
+    TimelineSourceActivity, TitleDisclosure, TitleObservationResult, TitleStabilizer,
+    TrackingCommand, TrackingEvidence, TrackingPersistenceIntent, TrackingPersistencePort,
+    TrackingPersistenceSubmit, TrackingService, WorkLane, bounded_runtime_lanes, latest_mailbox,
 };
 #[cfg(windows)]
 use openmanic_application::{
@@ -677,26 +677,10 @@ fn append_tracking_debug_log(log_path: &Path, line: &str) {
     let _ = writeln!(file, "{line}");
 }
 
-fn settings_with_development_defaults(settings: &SettingsSnapshot) -> SettingsSnapshot {
-    SettingsSnapshot::new(
-        1,
-        settings.start_tracking_automatically(),
-        settings.start_at_login(),
-        settings.close_to_tray(),
-        settings.idle_threshold_seconds(),
-        settings.foreground_switch_delay_seconds(),
-        settings.idle_policy_code(),
-        true,
-        settings.time_zone_mode(),
-        settings.manual_time_zone_id().map(str::to_owned),
-        settings.theme_mode(),
-        settings.density_code(),
-        settings.notifications_enabled(),
-        settings.focus_sounds_enabled(),
-        settings.tray_explanation_acknowledged(),
-        settings.revision(),
-    )
-}
+// First-launch consent is asked once per install and persisted with the revision
+// of the explanation that was accepted; startup never writes settings itself.
+// Fresh stores synthesize a not-yet-consented snapshot (safe_default) and tracking
+// stays off until the onboarding screen persists a nonzero consent revision.
 
 /// Stable identifiers allocated by the process boundary for local commands and evidence.
 #[derive(Debug, Default)]
@@ -1396,6 +1380,8 @@ struct RuntimeResources {
     theme_mode: Arc<Mutex<u8>>,
     settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: Arc<AtomicBool>,
+    settings_row_persisted: Arc<AtomicBool>,
+    settings_save_failure: Arc<Mutex<Option<String>>>,
     tracking_debug: Arc<Mutex<TrackingDebugState>>,
     tracking_debug_log: PathBuf,
     restore_requested: Arc<AtomicBool>,
@@ -1476,36 +1462,20 @@ impl RuntimeResources {
                 )
             });
         let layout_snapshot = Arc::new(Mutex::new(initial_layout));
-        let mut initial_settings = store
-            .writer()
-            .settings_snapshot()
+        let (initial_settings, settings_row_persisted) = match store.writer().settings_snapshot() {
+            Ok(Some(snapshot)) => (snapshot, true),
             // A corrupt optional settings document must not prevent recovery to the safe,
             // local-first defaults. Subsequent explicit settings saves replace the singleton.
-            .unwrap_or(None)
-            .unwrap_or_else(SettingsSnapshot::safe_default);
-        if initial_settings.consent_revision() == 0 || !initial_settings.collect_window_titles() {
-            let accepted = settings_with_development_defaults(&initial_settings);
-            if SettingsPersistence::replace_settings(
-                store.writer(),
-                &accepted,
-                Some(initial_settings.revision()),
-            )
-            .is_ok()
-            {
-                initial_settings = store
-                    .writer()
-                    .settings_snapshot()
-                    .ok()
-                    .flatten()
-                    .unwrap_or(accepted);
-            }
-        }
+            Ok(None) | Err(_) => (SettingsSnapshot::safe_default(), false),
+        };
         let initial_theme_mode = initial_settings.theme_mode().code();
         let theme_mode = Arc::new(Mutex::new(initial_theme_mode));
         let settings_snapshot = Arc::new(Mutex::new(initial_settings));
         let tracking_permitted = Arc::new(AtomicBool::new(settings_snapshot.lock().is_ok_and(
             |settings| settings.consent_revision() > 0 && settings.start_tracking_automatically(),
         )));
+        let settings_row_persisted = Arc::new(AtomicBool::new(settings_row_persisted));
+        let settings_save_failure = Arc::new(Mutex::new(None));
         let tracking_debug = Arc::new(Mutex::new(TrackingDebugState::default()));
         let tracking_debug_log = data_root.join("tracking-debug.log");
         let store = Arc::new(Mutex::new(store));
@@ -1531,6 +1501,8 @@ impl RuntimeResources {
         let worker_theme_mode = Arc::clone(&theme_mode);
         let worker_settings_snapshot = Arc::clone(&settings_snapshot);
         let worker_tracking_permitted = Arc::clone(&tracking_permitted);
+        let worker_settings_row_persisted = Arc::clone(&settings_row_persisted);
+        let worker_settings_save_failure = Arc::clone(&settings_save_failure);
         let worker_store = Arc::clone(&store);
         let writer_handle = thread::Builder::new()
             .name(ThreadRoot::new(RuntimeWorker::Writer).name().to_owned())
@@ -1552,6 +1524,8 @@ impl RuntimeResources {
                     worker_theme_mode,
                     worker_settings_snapshot,
                     worker_tracking_permitted,
+                    worker_settings_row_persisted,
+                    worker_settings_save_failure,
                 );
             })
             .map_err(|_| CompositionError::Runtime)?;
@@ -1582,6 +1556,8 @@ impl RuntimeResources {
                 theme_mode,
                 settings_snapshot,
                 tracking_permitted,
+                settings_row_persisted,
+                settings_save_failure,
                 tracking_debug,
                 tracking_debug_log,
                 restore_requested: Arc::new(AtomicBool::new(false)),
@@ -1764,6 +1740,30 @@ impl RuntimeResources {
                 ),
                 LaneSubmit::Enqueued
             )
+    }
+
+    /// Returns the optimistic-revision expectation the writer accepts: a settings
+    /// row pinned by its revision once it exists, or no-row semantics while the
+    /// store has never persisted settings. The synthesized snapshot's revision
+    /// may be 0 either way, so row-ness is tracked, not inferred from revisions.
+    fn settings_expected_revision(
+        &self,
+        loaded_revision: EntityRevision,
+    ) -> Option<EntityRevision> {
+        if self.settings_row_persisted.load(Ordering::Acquire) {
+            Some(loaded_revision)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the most recent unpublished settings-write failure, clearing it,
+    /// so a screen waiting on a save can surface the reason and offer a retry.
+    fn take_settings_save_failure(&self) -> Option<String> {
+        self.settings_save_failure
+            .lock()
+            .ok()
+            .and_then(|mut failure| failure.take())
     }
 
     fn try_submit_settings(
@@ -2599,6 +2599,8 @@ fn run_writer_worker(
     theme_mode: Arc<Mutex<u8>>,
     settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: Arc<AtomicBool>,
+    settings_row_persisted: Arc<AtomicBool>,
+    settings_save_failure: Arc<Mutex<Option<String>>>,
 ) {
     let foreground_switch_delay_seconds = settings_snapshot.lock().map_or(
         openmanic_application::DEFAULT_FOREGROUND_SWITCH_DELAY_SECONDS,
@@ -2655,6 +2657,8 @@ fn run_writer_worker(
                     &theme_mode,
                     &settings_snapshot,
                     &tracking_permitted,
+                    &settings_row_persisted,
+                    &settings_save_failure,
                 );
                 let event = services.tracking.handle(system_checkpoint());
                 let persisted = event.committed_data_revision().is_some()
@@ -2684,6 +2688,8 @@ fn run_writer_worker(
                     &theme_mode,
                     &settings_snapshot,
                     &tracking_permitted,
+                    &settings_row_persisted,
+                    &settings_save_failure,
                 );
                 if let Some(request) = current_calendar_projection.as_ref() {
                     publish_calendar_snapshot(&store, request, &calendar_snapshots);
@@ -2774,6 +2780,8 @@ fn drain_writer_lanes(
     theme_mode: &Arc<Mutex<u8>>,
     settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: &Arc<AtomicBool>,
+    settings_row_persisted: &Arc<AtomicBool>,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
 ) {
     while let LaneReceive::Work { work, .. } = lanes.try_receive() {
         process_writer_work(
@@ -2788,7 +2796,65 @@ fn drain_writer_lanes(
             theme_mode,
             settings_snapshot,
             tracking_permitted,
+            settings_row_persisted,
+            settings_save_failure,
         );
+    }
+}
+
+// One durable settings replacement. A failed write must record its reason where
+// the UI can take it, or a screen waiting on "saving" has no way to recover.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the replacement touches each independent runtime boundary exactly once"
+)]
+fn process_settings_replacement(
+    snapshot: SettingsSnapshot,
+    expected_revision: Option<EntityRevision>,
+    store: &Arc<Mutex<SqliteStore>>,
+    settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
+    tracking_permitted: &Arc<AtomicBool>,
+    settings_row_persisted: &Arc<AtomicBool>,
+    foreground_switch_stabilizer: &mut ForegroundSwitchStabilizer,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
+) {
+    let write = store
+        .lock()
+        .map_err(|_| SettingsPersistenceError::Failed)
+        .and_then(|mut writer_store| {
+            SettingsPersistence::replace_settings(
+                writer_store.writer(),
+                &snapshot,
+                expected_revision,
+            )
+        });
+    match write {
+        Ok(_) => {
+            let Ok(mut current) = settings_snapshot.lock() else {
+                return;
+            };
+            settings_row_persisted.store(true, Ordering::Release);
+            tracking_permitted.store(
+                snapshot.consent_revision() > 0 && snapshot.start_tracking_automatically(),
+                Ordering::Release,
+            );
+            foreground_switch_stabilizer
+                .set_delay_seconds(snapshot.foreground_switch_delay_seconds());
+            *current = snapshot;
+        }
+        Err(error) => {
+            if let Ok(mut last_failure) = settings_save_failure.lock() {
+                // The reason names the call, the revision it pinned, and the
+                // storage's own error, so the record is actionable as-is.
+                *last_failure = Some(format!(
+                    "replace_settings (expected revision {}) failed: {error:?}",
+                    expected_revision.map_or_else(
+                        || "absent".to_owned(),
+                        |revision| revision.get().to_string()
+                    ),
+                ));
+            }
+        }
     }
 }
 
@@ -2812,30 +2878,24 @@ fn process_writer_work(
     theme_mode: &Arc<Mutex<u8>>,
     settings_snapshot: &Arc<Mutex<SettingsSnapshot>>,
     tracking_permitted: &Arc<AtomicBool>,
+    settings_row_persisted: &Arc<AtomicBool>,
+    settings_save_failure: &Arc<Mutex<Option<String>>>,
 ) {
     if let WriterWork::Settings {
         snapshot,
         expected_revision,
     } = work
     {
-        if let Ok(mut writer_store) = store.lock()
-            && SettingsPersistence::replace_settings(
-                writer_store.writer(),
-                &snapshot,
-                expected_revision,
-            )
-            .is_ok()
-            && let Ok(mut current) = settings_snapshot.lock()
-        {
-            tracking_permitted.store(
-                snapshot.consent_revision() > 0 && snapshot.start_tracking_automatically(),
-                Ordering::Release,
-            );
-            services
-                .foreground_switch_stabilizer
-                .set_delay_seconds(snapshot.foreground_switch_delay_seconds());
-            *current = snapshot;
-        }
+        process_settings_replacement(
+            snapshot,
+            expected_revision,
+            store,
+            settings_snapshot,
+            tracking_permitted,
+            settings_row_persisted,
+            &mut services.foreground_switch_stabilizer,
+            settings_save_failure,
+        );
         return;
     }
     if let WriterWork::Layout {
@@ -4197,6 +4257,7 @@ struct VerticalSliceApp {
     close_to_tray: WindowsTrayController,
     settings_controller: SettingsController,
     onboarding_submission_pending: bool,
+    onboarding_failure: Option<String>,
     export_destination: String,
     import_source: String,
     backup_destination: String,
@@ -4306,6 +4367,10 @@ impl VerticalSlice {
         3
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the initializer names every app-owned field once, in declaration order; splitting it would just hide the field list"
+    )]
     fn into_native_app(self) -> VerticalSliceApp {
         let layout = self.runtime.layout_snapshot.lock().map_or_else(
             |_| LayoutDocument::safe_default(),
@@ -4351,6 +4416,7 @@ impl VerticalSlice {
             close_to_tray,
             settings_controller,
             onboarding_submission_pending: false,
+            onboarding_failure: None,
             export_destination: String::new(),
             import_source: String::new(),
             backup_destination: String::new(),
@@ -6003,9 +6069,10 @@ impl VerticalSliceApp {
                             settings,
                             expected_revision,
                         }) = self.settings_controller.apply(SettingsAction::Save)
-                        && self
-                            .runtime
-                            .try_submit_settings(settings, Some(expected_revision))
+                        && self.runtime.try_submit_settings(
+                            settings,
+                            self.runtime.settings_expected_revision(expected_revision),
+                        )
                     {
                         ui.label("Saving settings...");
                     }
@@ -6124,39 +6191,89 @@ impl VerticalSliceApp {
         ui.add_space(16.0);
         ui.heading("Welcome to OpenManic");
         ui.label(
-            "Your activity data stays on this device. No account or network setup is required.",
+            "OpenManic records the foreground application on this device. Your data stays local — no account, no server, no network access.",
         );
-        ui.label("OpenManic records the foreground application after you continue. Window titles remain off by default.");
         ui.label(
-            "You can pause tracking or change privacy, startup, and data settings at any time.",
+            "Window titles are off by default. If you enable them, a title is kept only after it stays unchanged for two seconds, and the same text is stored once, not per observation.",
         );
+        ui.label(format!(
+            "Your data lives in {}. You can move it at any time from Settings \u{2192} Data & Categories \u{2192} Advanced data tools.",
+            self.bootstrap.data_root().path().display()
+        ));
+        ui.label(format!(
+            "Defaults: tracking starts when you accept; closing the window hides to the tray ({}); start at login is {}. Everything is changeable later in Settings.",
+            if settings.close_to_tray() {
+                "on"
+            } else {
+                "off"
+            },
+            if settings.start_at_login() {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+        // A recorded writer failure releases the wait and shows the reason; the
+        // buttons below stay clickable so consent can be retried.
+        if let Some(reason) = self.runtime.take_settings_save_failure() {
+            self.onboarding_submission_pending = false;
+            self.onboarding_failure = Some(reason);
+        }
         if self.onboarding_submission_pending {
             ui.label("Saving your local tracking choice...");
             return;
         }
-        if ui.button("Accept defaults and start tracking").clicked() {
-            let accepted = SettingsSnapshot::new(
-                1,
-                settings.start_tracking_automatically(),
-                settings.start_at_login(),
-                settings.close_to_tray(),
-                settings.idle_threshold_seconds(),
-                settings.foreground_switch_delay_seconds(),
-                settings.idle_policy_code(),
-                settings.collect_window_titles(),
-                settings.time_zone_mode(),
-                settings.manual_time_zone_id().map(str::to_owned),
-                settings.theme_mode(),
-                settings.density_code(),
-                settings.notifications_enabled(),
-                settings.focus_sounds_enabled(),
-                settings.tray_explanation_acknowledged(),
-                settings.revision(),
-            );
-            if self.runtime.try_submit_settings(accepted, None) {
-                self.onboarding_submission_pending = true;
-            }
+        if let Some(reason) = &self.onboarding_failure {
+            ui.label(format!(
+                "Saving your choice did not go through ({reason}). Nothing was changed — please try again."
+            ));
         }
+        ui.horizontal(|ui| {
+            if ui.button("Accept defaults and start tracking").clicked() {
+                self.queue_onboarding_acceptance(&settings);
+            }
+            if ui.button("Open settings instead").clicked() {
+                self.request_layout_aware_navigation(openmanic_ui_egui::Route::Settings);
+            }
+        });
+    }
+
+    // Row-ness decides no-row vs pinned-revision semantics: a pre-consent
+    // settings save may have created the singleton before consent.
+    fn queue_onboarding_acceptance(&mut self, settings: &SettingsSnapshot) {
+        let accepted = Self::onboarding_accepted_settings(settings);
+        self.onboarding_failure = None;
+        let expected = self.runtime.settings_expected_revision(settings.revision());
+        if self.runtime.try_submit_settings(accepted, expected) {
+            self.onboarding_submission_pending = true;
+        } else {
+            self.onboarding_failure = Some(
+                "the save could not be queued. Try again after current work finishes.".to_owned(),
+            );
+        }
+    }
+
+    // Acceptance versions the explanation consent without changing any other
+    // preference, so toggles changed in settings before consent survive it.
+    fn onboarding_accepted_settings(settings: &SettingsSnapshot) -> SettingsSnapshot {
+        SettingsSnapshot::new(
+            1,
+            settings.start_tracking_automatically(),
+            settings.start_at_login(),
+            settings.close_to_tray(),
+            settings.idle_threshold_seconds(),
+            settings.foreground_switch_delay_seconds(),
+            settings.idle_policy_code(),
+            settings.collect_window_titles(),
+            settings.time_zone_mode(),
+            settings.manual_time_zone_id().map(str::to_owned),
+            settings.theme_mode(),
+            settings.density_code(),
+            settings.notifications_enabled(),
+            settings.focus_sounds_enabled(),
+            settings.tray_explanation_acknowledged(),
+            settings.revision(),
+        )
     }
 
     fn reconcile_persisted_appearance(&mut self, context: &eframe::egui::Context) {
@@ -8488,6 +8605,10 @@ impl eframe::App for VerticalSliceApp {
             .id_salt("openmanic-dashboard-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // First thing in the scroll: anything after the ScrollArea gets
+                // zero height (the area is not auto-shrunk), so the consent
+                // card must live inside it.
+                self.render_onboarding(ui);
                 let route_before_shell = self.app.controller().model().route();
                 let tracking_enabled = !self.tracking_paused;
                 self.app.set_header_tracking_enabled(tracking_enabled);
@@ -8518,7 +8639,6 @@ impl eframe::App for VerticalSliceApp {
                         openmanic_ui_egui::Route::Settings => self.render_settings_dashboard(ui),
                     });
             });
-        self.render_onboarding(ui);
         self.publish_day_projection();
         self.dispatch_ui_commands();
         let context = ui.ctx().clone();
@@ -8810,13 +8930,17 @@ fn store_identity(root: &Path) -> [u8; 16] {
 mod tests {
     use std::{
         fs,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use openmanic_application::{
         CalendarBlockId, CatalogCommand, EntityRevision, LaneCapacities, LaneReceive,
-        ScheduleCommand, ScheduleId, ScheduleOccurrenceId, ScheduleSnapshot, TrackingCommand,
-        TrackingEvidence, WorkLane, bounded_runtime_lanes,
+        ScheduleCommand, ScheduleId, ScheduleOccurrenceId, ScheduleSnapshot, SettingsPersistence,
+        SettingsSnapshot, SettingsThemeMode, TrackingCommand, TrackingEvidence, WorkLane,
+        bounded_runtime_lanes,
     };
     use openmanic_domain::{
         Application, ApplicationId, ApplicationName, Category, CategoryId, CategoryName,
@@ -8824,18 +8948,19 @@ mod tests {
         UtcMicros,
     };
     use openmanic_platform::WindowsPlatformAction;
+    use openmanic_storage_sqlite::{SqliteStore, StoreOpenOptions};
 
     use crate::day::utc_now_micros;
 
     use super::{
         CommandIdentifiers, ForegroundSwitchDecision, ForegroundSwitchStabilizer,
-        PlatformActionRouter, ScheduleDraft, ScheduleDraftValidationError, TrackingDebugState,
-        UiInbox, UiIngress, calendar_schedule_target, category_filter_label, civil_date_from_days,
-        day_range, filter_entry_selected, focus_remaining_label, focus_remaining_us,
-        foreground_observed_at, format_clock_label, format_schedule_date, format_utc_clock,
-        format_utc_range, initial_category_for_application, initial_category_id,
-        record_tracking_observation, recurring_schedule_rule, set_tracking_delivery,
-        store_identity,
+        PlatformActionRouter, RuntimeResources, ScheduleDraft, ScheduleDraftValidationError,
+        TrackingDebugState, UiInbox, UiIngress, VerticalSliceApp, calendar_schedule_target,
+        category_filter_label, civil_date_from_days, day_range, filter_entry_selected,
+        focus_remaining_label, focus_remaining_us, foreground_observed_at, format_clock_label,
+        format_schedule_date, format_utc_clock, format_utc_range, initial_category_for_application,
+        initial_category_id, process_settings_replacement, record_tracking_observation,
+        recurring_schedule_rule, set_tracking_delivery, store_identity,
     };
 
     #[test]
@@ -9162,6 +9287,445 @@ mod tests {
                 .expect("the current UTC day has a positive range")
                 .duration_us(),
             86_400_000_000
+        );
+    }
+
+    fn startup_settings(consent_revision: u32, collect_window_titles: bool) -> SettingsSnapshot {
+        SettingsSnapshot::new(
+            consent_revision,
+            true,
+            false,
+            true,
+            300,
+            10,
+            1,
+            collect_window_titles,
+            0,
+            None,
+            SettingsThemeMode::Dark,
+            1,
+            true,
+            true,
+            false,
+            EntityRevision::new(0),
+        )
+    }
+
+    #[test]
+    fn fresh_store_startup_blocks_tracking_until_consent_and_writes_nothing() {
+        let data_root =
+            std::env::temp_dir().join(format!("openmanic-fresh-store-{}", std::process::id()));
+        std::fs::create_dir_all(&data_root).expect("test data root is created");
+        let store_path = data_root.join("openmanic.sqlite3");
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("fresh test store opens and migrates");
+
+        // Before startup nothing is persisted, so a restart cannot inherit consent.
+        let mut store = store;
+        assert_eq!(
+            store
+                .writer()
+                .settings_snapshot()
+                .expect("fresh settings read runs"),
+            None
+        );
+
+        let (runtime, _snapshots, _calendar_snapshots) =
+            RuntimeResources::start(store, data_root.clone())
+                .expect("startup wires runtime boundaries");
+        let settings = runtime
+            .settings_snapshot
+            .lock()
+            .expect("runtime settings lock");
+        assert_eq!(
+            settings.consent_revision(),
+            0,
+            "a fresh store has not accepted the tracking explanation"
+        );
+        assert!(
+            !settings.collect_window_titles(),
+            "fresh store keeps titles off, as the onboarding text promises"
+        );
+        assert!(
+            !runtime
+                .tracking_permitted
+                .load(std::sync::atomic::Ordering::Acquire),
+            "tracking must not run before explicit consent"
+        );
+        drop(settings);
+        drop(runtime);
+
+        // Startup wrote nothing: the settings row is still absent, so the
+        // onboarding screen stays responsible for persisting acceptance.
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("test store reopens");
+        let mut store = store;
+        assert_eq!(
+            store
+                .writer()
+                .settings_snapshot()
+                .expect("reopened settings read runs"),
+            None,
+            "startup must not persist consent on its own"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn persisted_consent_opens_the_tracking_gate_and_startup_never_rewrites_it() {
+        let data_root =
+            std::env::temp_dir().join(format!("openmanic-accepted-store-{}", std::process::id()));
+        std::fs::create_dir_all(&data_root).expect("test data root is created");
+        let store_path = data_root.join("openmanic.sqlite3");
+        let mut store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("fresh test store opens and migrates");
+
+        // The onboarding acceptance shape: a nonzero explanation revision,
+        // and an explicit titles-off choice that must survive any restart.
+        let accepted = startup_settings(1, false);
+        SettingsPersistence::replace_settings(store.writer(), &accepted, None)
+            .expect("first accepted settings write");
+        drop(store);
+
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("test store reopens");
+        let (runtime, _snapshots, _calendar_snapshots) =
+            RuntimeResources::start(store, data_root.clone())
+                .expect("startup wires runtime boundaries");
+        let settings = runtime
+            .settings_snapshot
+            .lock()
+            .expect("runtime settings lock");
+        assert_eq!(settings.consent_revision(), accepted.consent_revision());
+        assert!(!settings.collect_window_titles());
+        drop(settings);
+        assert!(
+            runtime
+                .tracking_permitted
+                .load(std::sync::atomic::Ordering::Acquire),
+            "persisted consent permits tracking without asking again"
+        );
+        drop(runtime);
+
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&data_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("test store reopens unchanged");
+        let mut store = store;
+        let persisted = store
+            .writer()
+            .settings_snapshot()
+            .expect("post-startup settings read runs")
+            .expect("accepted settings row persists");
+        assert_eq!(persisted.consent_revision(), 1);
+        assert!(!persisted.collect_window_titles());
+        assert_eq!(persisted.idle_threshold_seconds(), 300);
+        drop(store);
+        let _ = std::fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn settings_expected_revision_tracks_row_existence_not_revision_values() {
+        // Synthesized and persisted snapshots can both carry revision 0, so the
+        // write expectation is decided by whether a settings row exists.
+        let fresh_root =
+            std::env::temp_dir().join(format!("openmanic-row-flags-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&fresh_root).expect("fresh data root is created");
+        let fresh_store = SqliteStore::open(
+            &fresh_root.join("openmanic.sqlite3"),
+            &StoreOpenOptions::new(
+                store_identity(&fresh_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("fresh test store opens and migrates");
+        let (fresh_runtime, _snapshots, _calendar_snapshots) =
+            RuntimeResources::start(fresh_store, fresh_root.clone())
+                .expect("startup wires runtime boundaries");
+        assert_eq!(
+            fresh_runtime.settings_expected_revision(EntityRevision::new(0)),
+            None,
+            "no settings row yet, so the first write is a create and must use no-row semantics"
+        );
+        drop(fresh_runtime);
+        let _ = std::fs::remove_dir_all(fresh_root);
+
+        let persisted_root = std::env::temp_dir().join(format!(
+            "openmanic-row-flags-persisted-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&persisted_root).expect("persisted data root is created");
+        let store_path = persisted_root.join("openmanic.sqlite3");
+        let mut persisted = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&persisted_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("persisted test store opens and migrates");
+        SettingsPersistence::replace_settings(
+            persisted.writer(),
+            &startup_settings(1, false),
+            None,
+        )
+        .expect("accepted settings row is persisted");
+        drop(persisted);
+
+        let store = SqliteStore::open(
+            &store_path,
+            &StoreOpenOptions::new(
+                store_identity(&persisted_root),
+                utc_now_micros(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        )
+        .expect("test store reopens");
+        let (runtime, _snapshots, _calendar_snapshots) =
+            RuntimeResources::start(store, persisted_root.clone())
+                .expect("startup wires runtime boundaries");
+        let loaded_revision = runtime
+            .settings_snapshot
+            .lock()
+            .expect("runtime settings lock")
+            .revision();
+        assert_eq!(
+            runtime.settings_expected_revision(loaded_revision),
+            Some(loaded_revision),
+            "an existing settings row is always replaced against its pinned revision"
+        );
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(persisted_root);
+    }
+
+    // Shared harness for driving the settings replacement without worker threads.
+    struct SettingsReplacementHarness {
+        data_root: std::path::PathBuf,
+        store: Arc<Mutex<SqliteStore>>,
+        settings_snapshot: Arc<Mutex<SettingsSnapshot>>,
+        tracking_permitted: Arc<AtomicBool>,
+        settings_row_persisted: Arc<AtomicBool>,
+        settings_save_failure: Arc<Mutex<Option<String>>>,
+        stabilizer: ForegroundSwitchStabilizer,
+    }
+
+    impl SettingsReplacementHarness {
+        fn open(tag: &str) -> Self {
+            let data_root =
+                std::env::temp_dir().join(format!("openmanic-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&data_root).expect("test data root is created");
+            let store = SqliteStore::open(
+                &data_root.join("openmanic.sqlite3"),
+                &StoreOpenOptions::new(
+                    store_identity(&data_root),
+                    utc_now_micros(),
+                    env!("CARGO_PKG_VERSION"),
+                ),
+            )
+            .expect("failure-path test store opens and migrates");
+            Self {
+                data_root,
+                store: Arc::new(Mutex::new(store)),
+                settings_snapshot: Arc::new(Mutex::new(SettingsSnapshot::safe_default())),
+                tracking_permitted: Arc::new(AtomicBool::new(false)),
+                settings_row_persisted: Arc::new(AtomicBool::new(false)),
+                settings_save_failure: Arc::new(Mutex::new(None)),
+                stabilizer: ForegroundSwitchStabilizer::new(10),
+            }
+        }
+
+        fn replace(&mut self, consent_revision: u32, expected_revision: Option<EntityRevision>) {
+            let snapshot = startup_settings(consent_revision, false);
+            process_settings_replacement(
+                snapshot,
+                expected_revision,
+                &self.store,
+                &self.settings_snapshot,
+                &self.tracking_permitted,
+                &self.settings_row_persisted,
+                &mut self.stabilizer,
+                &self.settings_save_failure,
+            );
+        }
+    }
+
+    impl Drop for SettingsReplacementHarness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data_root);
+        }
+    }
+
+    #[test]
+    fn settings_write_failure_records_reason_and_keeps_banner_open() {
+        let mut harness = SettingsReplacementHarness::open("save-failure");
+
+        // The race the row-ness tracking exists for: no settings row yet, so a
+        // pinned-revision expectation conflicts and the reason must land in the
+        // failure slot instead of vanishing.
+        harness.replace(1, Some(EntityRevision::new(0)));
+        let reason = harness
+            .settings_save_failure
+            .lock()
+            .expect("failure slot lock")
+            .take()
+            .expect("a failed write records its reason");
+        assert!(
+            reason.contains("RevisionConflict"),
+            "the reason names the storage error: {reason}"
+        );
+        assert!(
+            reason.contains("expected revision 0"),
+            "the reason names the pinned expectation: {reason}"
+        );
+        assert!(
+            !harness.tracking_permitted.load(Ordering::Acquire),
+            "a failed consent write must not permit tracking"
+        );
+        assert!(
+            !harness.settings_row_persisted.load(Ordering::Acquire),
+            "a failed first write leaves the store without a settings row"
+        );
+        assert_eq!(
+            harness
+                .settings_snapshot
+                .lock()
+                .expect("runtime settings lock")
+                .consent_revision(),
+            0
+        );
+    }
+
+    #[test]
+    fn settings_write_retry_after_failure_consents_and_clears_the_slot() {
+        let mut harness = SettingsReplacementHarness::open("save-recovery");
+        harness.replace(1, Some(EntityRevision::new(0)));
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .take()
+                .is_some()
+        );
+
+        // Retry with no-row semantics succeeds: tracking opens, the snapshot
+        // updates, and the failure slot stays empty for the next write.
+        harness.replace(1, None);
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .is_none(),
+            "a successful write leaves no failure behind"
+        );
+        assert!(
+            harness.tracking_permitted.load(Ordering::Acquire),
+            "an accepted consent write permits tracking"
+        );
+        assert!(
+            harness.settings_row_persisted.load(Ordering::Acquire),
+            "after the first successful write, later writes must pin the row's revision"
+        );
+        assert_eq!(
+            harness
+                .settings_snapshot
+                .lock()
+                .expect("runtime settings lock")
+                .consent_revision(),
+            1
+        );
+    }
+
+    #[test]
+    fn pre_consent_settings_save_creates_the_row_but_keeps_tracking_off() {
+        // "Open settings instead" can save before consent. That write must mark
+        // the row as existing, so the later acceptance pins its revision, and
+        // must not start tracking on its own.
+        let mut harness = SettingsReplacementHarness::open("pre-consent-save");
+        harness.replace(0, None);
+        assert!(
+            harness
+                .settings_save_failure
+                .lock()
+                .expect("failure slot lock")
+                .is_none(),
+            "a first write with no-row semantics succeeds"
+        );
+        assert!(
+            harness.settings_row_persisted.load(Ordering::Acquire),
+            "a successful write records that the settings row now exists"
+        );
+        assert!(
+            !harness.tracking_permitted.load(Ordering::Acquire),
+            "a settings save without consent must not permit tracking"
+        );
+    }
+
+    #[test]
+    fn onboarding_acceptance_versions_consent_and_keeps_every_other_choice() {
+        // Every field differs from safe_default, and neighbouring bools differ
+        // from each other, so a builder that drops or swaps a choice fails.
+        let choices = |consent_revision| {
+            SettingsSnapshot::new(
+                consent_revision,
+                false,
+                true,
+                false,
+                600,
+                5,
+                2,
+                true,
+                1,
+                Some("America/Toronto".to_owned()),
+                SettingsThemeMode::Light,
+                2,
+                false,
+                true,
+                true,
+                EntityRevision::new(3),
+            )
+        };
+        assert_eq!(
+            VerticalSliceApp::onboarding_accepted_settings(&choices(0)),
+            choices(1),
+            "acceptance moves only the consent revision"
         );
     }
 

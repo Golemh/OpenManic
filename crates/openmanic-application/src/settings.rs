@@ -73,17 +73,21 @@ pub struct SettingsSnapshot {
 
 impl SettingsSnapshot {
     /// Returns safe local-first defaults before a settings record has been persisted.
+    ///
+    /// Consent starts unaccepted: first launch must ask explicitly before
+    /// tracking is permitted. Title collection starts off, matching the
+    /// privacy disclosure and the onboarding text the user accepts.
     #[must_use]
     pub const fn safe_default() -> Self {
         Self {
-            consent_revision: 1,
+            consent_revision: 0,
             start_tracking_automatically: true,
             start_at_login: false,
             close_to_tray: true,
             idle_threshold_seconds: 300,
             foreground_switch_delay_seconds: DEFAULT_FOREGROUND_SWITCH_DELAY_SECONDS,
             idle_policy_code: 1,
-            collect_window_titles: true,
+            collect_window_titles: false,
             time_zone_mode: 0,
             manual_time_zone_id: None,
             theme_mode: SettingsThemeMode::Dark,
@@ -267,11 +271,18 @@ mod tests {
     use crate::EntityRevision;
 
     #[test]
-    fn defaults_keep_titles_disabled_and_close_to_tray_enabled() {
+    fn defaults_require_consent_before_tracking_and_keep_titles_off() {
         let settings = SettingsSnapshot::safe_default();
-        assert_eq!(settings.consent_revision(), 1);
+        assert_eq!(
+            settings.consent_revision(),
+            0,
+            "fresh installs have not accepted the tracking explanation"
+        );
         assert!(settings.start_tracking_automatically());
-        assert!(settings.collect_window_titles());
+        assert!(
+            !settings.collect_window_titles(),
+            "title collection matches the disclosure and onboarding text: off by default"
+        );
         assert!(settings.close_to_tray());
         assert_eq!(
             settings.foreground_switch_delay_seconds(),

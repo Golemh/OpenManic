@@ -458,7 +458,7 @@ mod tests {
             }),
             None
         );
-        assert!(controller.view_model().jobs().is_empty());
+        assert_eq!(controller.view_model().jobs().len(), 0);
     }
 
     #[test]
